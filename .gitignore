@@ -1,0 +1,9 @@
+/.venv
+/stockfish
+/data/raw
+/data/processed
+
+/checkpoints/*
+!/checkpoints/board_only_move_predictor_3epochs.pt
+!/checkpoints/elo_conditioned_move_predictor_3epochs.pt
+
