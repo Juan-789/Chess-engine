@@ -1,0 +1,32 @@
+/* chess.com-style classification badge */
+.class-badge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  margin-bottom: 10px;
+  font-size: .8rem;
+  font-weight: 700;
+  letter-spacing: .3px;
+}
+.class-badge .class-icon {
+  font-size: 1rem;
+  line-height: 1;
+  width: 18px;
+  text-align: center;
+}
+.class-badge .class-label {
+  text-transform: uppercase;
+  font-size: .72rem;
+  letter-spacing: .8px;
+}
+.class-badge .class-desc {
+  font-weight: 500;
+  color: #8b92b0;
+  font-size: .72rem;
+  margin-left: auto;
+  text-align: right;
+  white-space: nowrap;
+}
+.class-detail { font-size: .82rem; line-height: 1.65; color: #9aa3c4; }
