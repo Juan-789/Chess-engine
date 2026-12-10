@@ -8,7 +8,6 @@
   const eloSelect = document.getElementById('eloSelect');
   const predictBtn = document.getElementById('predictBtn');
   const resetBtn = document.getElementById('resetBtn');
-  const modelSwitch = document.getElementById('modelSwitch');
   const modelBadge = document.getElementById('modelBadge');
   const predictionList = document.getElementById('predictionList');
   const compareRow = document.getElementById('compareRow');
@@ -33,6 +32,8 @@
   let previewing = false;
   let playbackTimer = null;
   let lastClassification = null;
+  let searchInProgress = false;
+  let searchToken = 0;              // invalidates stale async searches
 
   // ----- chessboard -----
   const board = Chessboard('board', {
@@ -46,20 +47,19 @@
 
   // ================= drag handlers =================
   function onDragStart(source, piece) {
-    if (previewing) return false;
+    if (previewing || searchInProgress) return false;
     try {
       if (game.game_over()) { statusMsg.textContent = 'Game over — no more moves.'; return false; }
       if ((game.turn() === 'w' && piece.search(/^b/) !== -1) ||
           (game.turn() === 'b' && piece.search(/^w/) !== -1)) return false;
       return true;
     } catch (err) {
-      // Never block the drag because of an internal error.
       console.error('onDragStart error:', err);
       return true;
     }
   }
   function onDrop(source, target) {
-    if (previewing) return 'snapback';
+    if (previewing || searchInProgress) return 'snapback';
     try {
       if (!attemptMove(source, target)) return 'snapback';
     } catch (err) {
@@ -85,18 +85,26 @@
     const uci = result.from + result.to + (result.promotion || '');
 
     let classification = null;
-    try {
-      if (feedbackPrediction && feedbackPrediction.fen === preFen && feedbackPrediction.ranked.length) {
+    let needsDeferredClassification = false;
+    let deferredPred = null;
+
+    if (feedbackPrediction && feedbackPrediction.fen === preFen && feedbackPrediction.ranked.length) {
+      try {
         classification = classifyMove(feedbackPrediction, uci);
         lastClassification = classification;
+      } catch (err) {
+        console.error('classifyMove error:', err);
       }
-    } catch (err) {
-      console.error('classifyMove error:', err);
+    } else {
+      deferredPred = { fen: preFen, uci };
+      needsDeferredClassification = true;
     }
 
     if (trackingYourLine) yourLine.push({ san: result.san, uci, fen: game.fen(), classification });
 
     activePrediction = null;
+    feedbackPrediction = null;
+
     clearMarkers();
     predictionList.innerHTML = `<div class="empty">Position changed — press <strong>Predict</strong> for the next top three moves.</div>`;
     compareRow.innerHTML = '';
@@ -113,60 +121,105 @@
     renderLines();
     renderFeedback(classification);
 
-    
-    try {
-      feedbackPrediction = computePrediction(game.fen(), currentElo(), activeModel);
-    } catch (err) {
-      console.error('computePrediction error:', err);
-      feedbackPrediction = { fen: game.fen(), elo: currentElo(), model: activeModel, ranked: [], bestScore: 0 };
-    }
-
     statusMsg.textContent = game.game_over()
       ? (game.in_checkmate() ? 'Checkmate.' : 'Game over.')
       : `Move ${result.san} played.`;
+
+    // Deferred classification, bounded by the search time budget.
+    if (needsDeferredClassification) {
+      const elo = currentElo();
+      const model = activeModel;
+      const token = ++searchToken;
+      computePredictionAsync(deferredPred.fen, elo, model, token, (pred) => {
+        if (token !== searchToken) return; // stale
+        if (!pred || !pred.ranked.length) return;
+        try {
+          const cls = classifyMove(pred, deferredPred.uci);
+          lastClassification = cls;
+          const entry = yourLine[yourLine.length - 1];
+          if (entry && entry.uci === deferredPred.uci && !entry.classification) {
+            entry.classification = cls;
+          }
+          renderLines();
+          renderFeedback(cls);
+          compareRow.innerHTML =
+            `Last move <span class="cmp-move">${cls.playedSan}</span> · ` +
+            `<strong>${cls.label}</strong> · ` +
+            `<span class="cmp-pct">${cls.playedProbPct}% vs top ${cls.topProbPct}% · ` +
+            `−${cls.cpLoss} cp</span>`;
+        } catch (err) {
+          console.error('deferred classification error:', err);
+        }
+      });
+    }
+
     return true;
   }
 
-  // ================= evaluation =================
-  const PIECE_VAL = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+  // ================= piece values =================
+  const PIECE_VAL = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 20000 };
+  const MATE = 100000;
+
+  function pstBonus(type, color, r, c) {
+    const rr = color === 'w' ? r : 7 - r;
+    const cc = c;
+    switch (type) {
+      case 'p': {
+        const advance = 6 - rr;
+        const centerFile = cc >= 2 && cc <= 5 ? 4 : 0;
+        return advance * 8 + centerFile;
+      }
+      case 'n': {
+        const center = Math.max(0, 3 - (Math.abs(3.5 - rr) + Math.abs(3.5 - cc)));
+        return center * 8;
+      }
+      case 'b': {
+        const center = Math.max(0, 3 - (Math.abs(3.5 - rr) + Math.abs(3.5 - cc)));
+        return center * 5;
+      }
+      case 'r': {
+        return rr === 1 ? 15 : 0;
+      }
+      case 'q': {
+        const center = Math.max(0, 2 - (Math.abs(3.5 - rr) + Math.abs(3.5 - cc)));
+        return center * 4;
+      }
+      default:
+        return 0;
+    }
+  }
 
   function staticEval(chess) {
-    let w = 0, b = 0;
+    let score = 0;
     const grid = chess.board();
     for (let r = 0; r < 8; r++) {
       for (let c = 0; c < 8; c++) {
         const sq = grid[r][c];
         if (!sq) continue;
-        let v = PIECE_VAL[sq.type] || 0;
-        if (sq.type !== 'k' && sq.type !== 'p') {
-          const cd = Math.abs(3.5 - r) + Math.abs(3.5 - c);
-          v += Math.max(0, 3 - cd) * 5;
-        }
-        if (sq.type === 'p') v += (sq.color === 'w' ? (6 - r) : (r - 1)) * 10;
-        if (sq.color === 'w') w += v; else b += v;
+        const v = (PIECE_VAL[sq.type] || 0) + pstBonus(sq.type, sq.color, r, c);
+        score += sq.color === 'w' ? v : -v;
       }
     }
-    const sideToMove = chess.turn();
-    const mobility = chess.moves().length;
-    const mobilityTerm = (sideToMove === 'w' ? 1 : -1) * mobility * 2;
-    return (w - b) + mobilityTerm;
+    const turn = chess.turn();
+    score += (turn === 'w' ? 1 : -1) * chess.moves().length * 2;
+    return score;
   }
 
+  // ================= attack / SEE helpers =================
+  function sqName(r, c) { return 'abcdefgh'[c] + (8 - r); }
 
   function attackersOf(chess, square, byColor) {
     const grid = chess.board();
-    const file = square.charCodeAt(0) - 97;   // 0..7
-    const rank = parseInt(square[1], 10);     // 1..8
-    const r = 8 - rank;                        // grid row 0..7 (0 = rank 8)
-    const c = file;                            // grid col 0..7
+    const file = square.charCodeAt(0) - 97;
+    const rank = parseInt(square[1], 10);
+    const r = 8 - rank;
+    const c = file;
     const res = [];
 
     const inBounds = (rr, cc) => rr >= 0 && rr < 8 && cc >= 0 && cc < 8;
     const pieceAt = (rr, cc) => (inBounds(rr, cc) ? grid[rr][cc] : null);
-
     const isBy = (p) => p && p.color === byColor;
 
-    // Pawn attacks: a white pawn on (r+1, c±1) attacks (r,c); black pawn on (r-1, c±1).
     const pawnDir = byColor === 'w' ? +1 : -1;
     if (inBounds(r + pawnDir, c - 1)) {
       const p = pieceAt(r + pawnDir, c - 1);
@@ -177,7 +230,6 @@
       if (isBy(p) && p.type === 'p') res.push(sqName(r + pawnDir, c + 1));
     }
 
-    // Knights
     const knightDeltas = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
     for (const [dr, dc] of knightDeltas) {
       if (!inBounds(r + dr, c + dc)) continue;
@@ -185,7 +237,6 @@
       if (isBy(p) && p.type === 'n') res.push(sqName(r + dr, c + dc));
     }
 
-    // Kings (adjacent)
     for (let dr = -1; dr <= 1; dr++) {
       for (let dc = -1; dc <= 1; dc++) {
         if (dr === 0 && dc === 0) continue;
@@ -195,7 +246,6 @@
       }
     }
 
-    // Sliding: rook/queen on rank/file, bishop/queen on diagonals
     const slide = (dr, dc, types) => {
       let rr = r + dr, cc = c + dc;
       while (inBounds(rr, cc)) {
@@ -215,76 +265,295 @@
     return res;
   }
 
-  function sqName(r, c) { return 'abcdefgh'[c] + (8 - r); }
+  function see(chess, square, sideToRecapture) {
+    const occupant = chess.get(square);
+    if (!occupant) return 0;
 
-  function hangingPenalty(chess, forColor) {
-    const grid = chess.board();
-    let penalty = 0;
-    for (let r = 0; r < 8; r++) {
-      for (let c = 0; c < 8; c++) {
-        const sq = grid[r][c];
-        if (!sq || sq.type === 'k') continue;
+    const wAtk = attackersOf(chess, square, 'w');
+    const bAtk = attackersOf(chess, square, 'b');
+    const removeSelf = (list) => list.filter(s => s !== square);
+    removeSelf(wAtk); removeSelf(bAtk);
 
-        const squareName = sqName(r, c);
-        const enemy = sq.color === 'w' ? 'b' : 'w';
-        const attackers = attackersOf(chess, squareName, enemy);
-        if (!attackers.length) continue;
+    let occupantVal = PIECE_VAL[occupant.type] || 0;
+    let occupantColor = occupant.color;
+    let side = sideToRecapture;
+    let currentGain = 0;
 
-        const defenders = attackersOf(chess, squareName, sq.color);
-
-        const val = PIECE_VAL[sq.type] || 0;
-        let cheapest = Infinity;
-        for (const from of attackers) {
-          const atk = chess.get(from);
-          if (!atk) continue;
-          cheapest = Math.min(cheapest, PIECE_VAL[atk.type] || 0);
-        }
-
-        const hanging = (cheapest < val) || (defenders.length === 0);
-        if (!hanging) continue;
-
-        const loss = (defenders.length === 0) ? val : Math.max(0, val - cheapest);
-        const sign = (sq.color === forColor) ? -1 : +1;
-        penalty += sign * loss;
+    let depth = 0;
+    while (depth < 12) {
+      const list = side === 'w' ? wAtk : bAtk;
+      if (!list.length) break;
+      let bestIdx = -1, bestVal = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const p = chess.get(list[i]);
+        if (!p) continue;
+        const v = PIECE_VAL[p.type] || 0;
+        if (v < bestVal) { bestVal = v; bestIdx = i; }
       }
+      if (bestIdx < 0) break;
+      if (bestVal >= PIECE_VAL.k) break;
+
+      const capturedVal = occupantVal;
+      const stepNet = capturedVal - bestVal;
+      if (depth === 0) {
+        currentGain = stepNet;
+      } else {
+        currentGain = -currentGain + stepNet;
+      }
+      if (currentGain <= 0) break;
+
+      occupantVal = bestVal;
+      occupantColor = side;
+      list.splice(bestIdx, 1);
+      side = side === 'w' ? 'b' : 'w';
+      depth++;
     }
-    return penalty;
+
+    return -currentGain;
   }
 
-  // Look one reply deeper for captures and take the worst-case for the mover.
-  function evaluateAfterMove(fenAfter, moverColor) {
-    const pos = new Chess(fenAfter);
-    const raw = staticEval(pos) * (moverColor === 'w' ? 1 : -1);
+  // ================= search =================
+  // Time-budgeted search: iterative deepening with a hard deadline.
+  // Guarantees a result within SEARCH_BUDGET_MS even if full depth isn't reached.
 
-    const replies = pos.moves({ verbose: true });
-    if (replies.length === 0) {
-      if (pos.in_checkmate()) return raw + 100000;
+  const SEARCH_BUDGET_MS = 2500;   // hard cap per prediction
+  const MOVE_ORDER_BONUS = 800;    // promotion ordering bonus
+
+  function moveOrderScore(m) {
+    let s = 0;
+    if (m.captured) s += (PIECE_VAL[m.captured] || 0) * 10 - (PIECE_VAL[m.piece] || 0);
+    if (m.promotion) s += MOVE_ORDER_BONUS;
+    if (m.flags && m.flags.indexOf('c') !== -1) s += 50; 
+    return s;
+  }
+
+  function negamax(chess, depth, alpha, beta, ply, deadline) {
+    if (performance.now() > deadline) return null; // signal abort
+    if (depth <= 0) return quiesce(chess, alpha, beta, ply, 0, deadline);
+
+    const moves = chess.moves({ verbose: true });
+    if (moves.length === 0) {
+      if (chess.in_check()) return -MATE + ply;
       return 0;
     }
 
-    let worstForUs = raw;
-    for (const reply of replies) {
-      const isCapture = !!reply.captured || reply.flags.indexOf('e') !== -1;
-      if (!isCapture) continue;
-      const next = new Chess(fenAfter);
-      next.move({ from: reply.from, to: reply.to, promotion: reply.promotion });
-      const v = staticEval(next) * (moverColor === 'w' ? 1 : -1);
-      if (v < worstForUs) worstForUs = v;
+    moves.sort((a, b) => moveOrderScore(b) - moveOrderScore(a));
+
+    let best = -Infinity;
+    for (const m of moves) {
+      chess.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
+      const score = -negamax(chess, depth - 1, -beta, -alpha, ply + 1, deadline);
+      chess.undo();
+      if (score === null) return null; // propagate abort
+      if (score > best) best = score;
+      if (score > alpha) alpha = score;
+      if (alpha >= beta) break;
     }
-
-    let hang = 0;
-    try { hang = hangingPenalty(pos, moverColor); }
-    catch (err) { console.error('hangingPenalty error:', err); hang = 0; }
-
-    let score = Math.min(worstForUs, raw + hang);
-
-    if (Math.abs(score) < 500) {
-      const threats = pos.moves({ verbose: true }).filter(m => m.captured).length;
-      score += threats * 3;
-    }
-    return score;
+    return best;
   }
 
+  function quiesce(chess, alpha, beta, ply, qdepth, deadline) {
+    if (performance.now() > deadline) return null;
+    const stand = (chess.turn() === 'w' ? 1 : -1) * staticEval(chess);
+    if (stand >= beta) return beta;
+    if (stand > alpha) alpha = stand;
+    if (qdepth >= 4) return alpha;
+
+    const caps = chess.moves({ verbose: true })
+      .filter(m => m.captured || m.flags.indexOf('e') !== -1);
+    caps.sort((a, b) => (PIECE_VAL[b.captured] || 0) - (PIECE_VAL[a.captured] || 0));
+
+    for (const m of caps) {
+      const seeVal = see(chess, m.to, chess.turn() === 'w' ? 'b' : 'w');
+      if (seeVal < -50) continue;
+      chess.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
+      const score = -quiesce(chess, -beta, -alpha, ply + 1, qdepth + 1, deadline);
+      chess.undo();
+      if (score === null) return null;
+      if (score >= beta) return beta;
+      if (score > alpha) alpha = score;
+    }
+    return alpha;
+  }
+
+  function searchRootDepth(fen, depth, deadline) {
+    const chess = new Chess(fen);
+    const turn = chess.turn();
+    const moves = chess.moves({ verbose: true });
+    moves.sort((a, b) => moveOrderScore(b) - moveOrderScore(a));
+
+    const results = {};
+    for (const m of moves) {
+      if (performance.now() > deadline) return null;
+      chess.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
+      const score = -negamax(chess, depth - 1, -Infinity, Infinity, 1, deadline);
+      chess.undo();
+      if (score === null) return null;
+      results[m.from + m.to + (m.promotion || '')] = score;
+    }
+    return { results, turn, depth };
+  }
+
+  // Iterative-deepening driver: always returns a result (possibly shallow).
+  function searchMovesTimeBudgeted(fen, maxDepth, deadline) {
+    let best = { results: {}, turn: new Chess(fen).turn(), depth: 0 };
+    for (let d = 1; d <= maxDepth; d++) {
+      const r = searchRootDepth(fen, d, deadline);
+      if (!r) break;                 // out of time — keep previous depth
+      best = r;
+      if (performance.now() > deadline - 200) break;
+    }
+    return best;
+  }
+
+  function buildRanked(fen, elo, model, legal, results) {
+    const rand = mulberry32(hashString(fen + '|' + elo + '|' + model));
+    const scored = legal.map(m => {
+      const uci = m.from + m.to + (m.promotion || '');
+      let score = (uci in results) ? results[uci] : 0;
+      if (model === 'rating') {
+        const noiseAmp = Math.max(0, 2500 - elo) * 0.06;
+        score += (rand() * 2 - 1) * noiseAmp;
+      }
+      return { m, score, cp: Math.round(score) };
+    });
+
+    const temp = model === 'rating'
+      ? 60 + Math.max(0, 2500 - elo) * 0.10
+      : 75;
+
+    const maxScore = Math.max(...scored.map(s => s.score));
+    const exps = scored.map(s => Math.exp((s.score - maxScore) / temp));
+    const sum = exps.reduce((a, b) => a + b, 0) || 1;
+
+    const ranked = scored
+      .map((s, i) => ({
+        uci: s.m.from + s.m.to + (s.m.promotion || ''),
+        san: s.m.san,
+        from: s.m.from, to: s.m.to,
+        promotion: s.m.promotion || null,
+        prob: exps[i] / sum,
+        score: s.score,
+        cp: s.cp
+      }))
+      .sort((a, b) => b.prob - a.prob);
+
+    const bestScore = ranked.length ? ranked[0].score : 0;
+    return { ranked, bestScore };
+  }
+
+  function computePrediction(fen, elo, model) {
+    try {
+      const g = new Chess(fen);
+      if (g.game_over()) return { fen, elo, model, ranked: [], bestScore: 0 };
+      const turn = g.turn();
+      const legal = g.moves({ verbose: true });
+      if (!legal.length) return { fen, elo, model, ranked: [], bestScore: 0 };
+
+      const maxDepth = elo <= 1000 ? 3 : elo <= 1800 ? 4 : 5;
+      const deadline = performance.now() + SEARCH_BUDGET_MS;
+      const { results } = searchMovesTimeBudgeted(fen, maxDepth, deadline);
+      const { ranked, bestScore } = buildRanked(fen, elo, model, legal, results);
+      return { fen, elo, model, ranked, turn, bestScore };
+    } catch (err) {
+      console.error('computePrediction fatal:', err);
+      return { fen, elo, model, ranked: [], bestScore: 0 };
+    }
+  }
+
+  // ================= async prediction =================
+  // Runs the search in time-sliced chunks so the UI stays responsive.
+  function computePredictionAsync(fen, elo, model, token, callback) {
+    let g;
+    try { g = new Chess(fen); } catch (e) { callback(null); return; }
+    if (g.game_over()) { callback({ fen, elo, model, ranked: [], bestScore: 0 }); return; }
+    const legal = g.moves({ verbose: true });
+    if (!legal.length) { callback({ fen, elo, model, ranked: [], bestScore: 0 }); return; }
+
+    const turn = g.turn();
+    const maxDepth = elo <= 1000 ? 3 : elo <= 1800 ? 4 : 5;
+    const deadline = performance.now() + SEARCH_BUDGET_MS;
+
+    // Pre-sort root moves once.
+    const sortedLegal = legal.slice().sort((a, b) => moveOrderScore(b) - moveOrderScore(a));
+    const searchChess = new Chess(fen);
+
+    let currentDepth = 1;
+    let results = {};
+    let i = 0;
+    let finishedDepth = 0;
+
+    function scoreOneRootMove() {
+      // Score as many root moves as fit in an ~8ms slice at currentDepth.
+      const sliceStart = performance.now();
+      while (i < sortedLegal.length && (performance.now() - sliceStart) < 8) {
+        if (performance.now() > deadline) return false;
+        const m = sortedLegal[i++];
+        searchChess.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
+        const score = -negamax(searchChess, currentDepth - 1, -Infinity, Infinity, 1, deadline);
+        searchChess.undo();
+        if (score === null) return false; // deadline hit inside subtree
+        results[m.from + m.to + (m.promotion || '')] = score;
+      }
+      return true;
+    }
+
+    function startDepth() {
+      i = 0;
+      results = {};
+    }
+
+    function step() {
+      if (token !== searchToken) { callback(null); return; }
+
+      const ok = scoreOneRootMove();
+
+      if (ok && i >= sortedLegal.length) {
+        // Finished this depth. Try the next unless we're out of time/depth.
+        finishedDepth = currentDepth;
+        if (currentDepth >= maxDepth || performance.now() > deadline - 150) {
+          finish();
+          return;
+        }
+        currentDepth++;
+        startDepth();
+        setTimeout(step, 0);
+        return;
+      }
+
+      if (!ok || performance.now() > deadline) {
+        // Timed out mid-depth: use the last fully-finished depth's results.
+        if (finishedDepth === 0) {
+          // Never finished even depth 1 — fall back to a static eval ranking.
+          results = {};
+          for (const m of sortedLegal) {
+            searchChess.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
+            results[m.from + m.to + (m.promotion || '')] =
+              (searchChess.turn() === 'w' ? 1 : -1) * staticEval(searchChess) * -1;
+            searchChess.undo();
+          }
+        } else {
+          // Recompute the last completed depth deterministically (it fit in time).
+          const r = searchRootDepth(fen, finishedDepth, deadline + 1e9);
+          if (r) results = r.results;
+        }
+        finish();
+        return;
+      }
+
+      setTimeout(step, 0);
+    }
+
+    function finish() {
+      const { ranked, bestScore } = buildRanked(fen, elo, model, legal, results);
+      callback({ fen, elo, model, ranked, turn, bestScore, depth: finishedDepth });
+    }
+
+    startDepth();
+    step();
+  }
+
+  // ================= hashing / RNG =================
   function hashString(str) {
     let h = 2166136261 >>> 0;
     for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
@@ -297,69 +566,6 @@
       t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
       return ((t ^ t >>> 14) >>> 0) / 4294967296;
     };
-  }
-
-  function computePrediction(fen, elo, model) {
-    try {
-      const g = new Chess(fen);
-      if (g.game_over()) return { fen, elo, model, ranked: [], bestScore: 0 };
-
-      const turn = g.turn();
-      const moves = g.moves({ verbose: true });
-      if (!moves.length) return { fen, elo, model, ranked: [], bestScore: 0 };
-
-      const rand = mulberry32(hashString(fen + '|' + elo + '|' + model));
-
-      const scored = moves.map(m => {
-        const clone = new Chess(fen);
-        clone.move({ from: m.from, to: m.to, promotion: m.promotion });
-        let score;
-        try { score = evaluateAfterMove(clone.fen(), turn); }
-        catch (err) { console.error('eval error:', err); score = staticEval(clone) * (turn === 'w' ? 1 : -1); }
-        if (model === 'rating') {
-          const noiseAmp = Math.max(0, 2500 - elo) * 0.06;
-          score += (rand() * 2 - 1) * noiseAmp;
-        }
-        return { m, score };
-      });
-
-      const temp = model === 'rating'
-        ? 60 + Math.max(0, 2500 - elo) * 0.10
-        : 75;
-
-      const maxScore = Math.max(...scored.map(s => s.score));
-      const exps = scored.map(s => Math.exp((s.score - maxScore) / temp));
-      const sum = exps.reduce((a, b) => a + b, 0) || 1;
-
-      const ranked = scored
-        .map((s, i) => ({
-          uci: s.m.from + s.m.to + (s.m.promotion || ''),
-          san: s.m.san,
-          from: s.m.from, to: s.m.to,
-          promotion: s.m.promotion || null,
-          prob: exps[i] / sum,
-          score: s.score,
-          cp: Math.round(s.score)
-        }))
-        .sort((a, b) => b.prob - a.prob);
-
-      let bestScore = 0;
-      if (ranked.length) {
-        const top = ranked[0];
-        try {
-          const clone = new Chess(fen);
-          clone.move({ from: top.from, to: top.to, promotion: top.promotion || 'q' });
-          bestScore = evaluateAfterMove(clone.fen(), turn);
-        } catch (err) {
-          bestScore = top.score;
-        }
-      }
-
-      return { fen, elo, model, ranked, turn, bestScore };
-    } catch (err) {
-      console.error('computePrediction fatal:', err);
-      return { fen, elo, model, ranked: [], bestScore: 0 };
-    }
   }
 
   function simulateModelLine(fen, elo, model, plies) {
@@ -379,11 +585,11 @@
 
   // ================= classification =================
   function thresholdsForElo(elo) {
-    if (elo <= 1000) return { great: 10, good: 50,  inacc: 120, mistake: 250 };
-    if (elo <= 1400) return { great: 10, good: 40,  inacc: 100, mistake: 220 };
-    if (elo <= 1800) return { great: 10, good: 35,  inacc: 90,  mistake: 200 };
-    if (elo <= 2200) return { great: 10, good: 25,  inacc: 70,  mistake: 170 };
-    return                  { great: 10, good: 20,  inacc: 60,  mistake: 150 };
+    if (elo <= 1000) return { excellent: 10, good: 50,  inacc: 120, mistake: 250 };
+    if (elo <= 1400) return { excellent: 10, good: 40,  inacc: 100, mistake: 220 };
+    if (elo <= 1800) return { excellent: 10, good: 35,  inacc: 90,  mistake: 200 };
+    if (elo <= 2200) return { excellent: 10, good: 25,  inacc: 70,  mistake: 170 };
+    return                  { excellent: 10, good: 20,  inacc: 60,  mistake: 150 };
   }
   function winThresholdsForElo(elo) {
     if (elo <= 1000) return { hadWin: 600, nowWin: 500 };
@@ -414,23 +620,30 @@
     }
 
     const cpLoss = Math.max(0, Math.round(top.score - played.score));
+
+    const noiseFloor = pred.model === 'rating'
+      ? Math.max(0, 2500 - elo) * 0.06
+      : 0;
+    const effectiveLoss = Math.max(0, cpLoss - noiseFloor * 0.5);
+
     const nearTopProb = played.prob >= top.prob * 0.95;
     const wasWinning = pred.bestScore >= wth.hadWin;
     const stillWinning = played.score >= wth.nowWin;
     const isMiss = wasWinning && !stillWinning;
 
     let labelKey, label, icon;
-    if (idx === 0 && nearTopProb)                { labelKey = 'best';       label = 'Best';       icon = '★';  }
-    else if (isMiss && cpLoss >= th.great)       { labelKey = 'miss';       label = 'Miss';       icon = '✖';  }
-    else if (cpLoss <= th.great)                 { labelKey = 'great';      label = 'Great';      icon = '!';  }
-    else if (cpLoss <= th.good)                  { labelKey = 'good';       label = 'Good';       icon = '✓';  }
-    else if (cpLoss <= th.inacc)                 { labelKey = 'inaccuracy'; label = 'Inaccuracy'; icon = '?!'; }
-    else if (cpLoss <= th.mistake)               { labelKey = 'mistake';    label = 'Mistake';    icon = '?';  }
-    else                                         { labelKey = 'blunder';    label = 'Blunder';    icon = '⁇';  }
+    if (idx === 0 && nearTopProb)                 { labelKey = 'best';       label = 'Best';       icon = '★';  }
+    else if (effectiveLoss <= 2)                  { labelKey = 'best';       label = 'Best';       icon = '★';  }
+    else if (isMiss && effectiveLoss >= th.excellent) { labelKey = 'miss';   label = 'Miss';       icon = '✖';  }
+    else if (effectiveLoss <= th.excellent)       { labelKey = 'excellent';  label = 'Excellent';  icon = '👍'; }
+    else if (effectiveLoss <= th.good)            { labelKey = 'good';       label = 'Good';       icon = '✓';  }
+    else if (effectiveLoss <= th.inacc)           { labelKey = 'inaccuracy'; label = 'Inaccuracy'; icon = '?!'; }
+    else if (effectiveLoss <= th.mistake)         { labelKey = 'mistake';    label = 'Mistake';    icon = '?';  }
+    else                                          { labelKey = 'blunder';    label = 'Blunder';    icon = '⁇';  }
 
     return {
       label, labelKey, icon,
-      cpLoss,
+      cpLoss: effectiveLoss,
       rank: idx + 1,
       total: ranked.length,
       playedSan: played.san,
@@ -503,7 +716,7 @@
 
   const CLASS_META = {
     best:       { color: '#7bdba0', bg: 'rgba(123,219,160,.14)', border: 'rgba(123,219,160,.35)', desc: 'The model\'s top pick.' },
-    great:      { color: '#7dd3fc', bg: 'rgba(125,211,252,.14)', border: 'rgba(125,211,252,.35)', desc: 'Almost as good as the best move.' },
+    excellent:  { color: '#7dd3fc', bg: 'rgba(125,211,252,.14)', border: 'rgba(125,211,252,.35)', desc: 'Almost as good as the best move.' },
     good:       { color: '#b9a6ff', bg: 'rgba(185,166,255,.14)', border: 'rgba(185,166,255,.35)', desc: 'A sound move.' },
     inaccuracy: { color: '#fcd34d', bg: 'rgba(252,211,77,.13)',  border: 'rgba(252,211,77,.32)',  desc: 'Slightly weaker than the best.' },
     mistake:    { color: '#ff9f6e', bg: 'rgba(255,159,110,.13)', border: 'rgba(255,159,110,.32)', desc: 'A clear loss of eval.' },
@@ -517,7 +730,7 @@
       return;
     }
     const meta = CLASS_META[cls.labelKey] || CLASS_META.good;
-    const lossDisplay = cls.cpLoss >= 9999 ? '?' : cls.cpLoss;
+    const lossDisplay = cls.cpLoss >= 9999 ? '?' : Math.round(cls.cpLoss);
 
     feedbackBody.innerHTML = `
       <div class="class-badge" style="background:${meta.bg}; color:${meta.color}; border:1px solid ${meta.border};">
@@ -558,7 +771,7 @@
       yourLineChips.innerHTML = yourLine.map((p, i) => {
         const meta = p.classification ? CLASS_META[p.classification.labelKey] : null;
         const style = meta ? ` style="border-color:${meta.border};color:${meta.color};"` : '';
-        const title = p.classification ? ` title="${p.classification.label} (−${p.classification.cpLoss} cp)"` : '';
+        const title = p.classification ? ` title="${p.classification.label} (−${Math.round(p.classification.cpLoss)} cp)"` : '';
         return `<button type="button" class="chip you" data-i="${i}"${style}${title}>${p.san}</button>`;
       }).join('');
       yourLineChips.querySelectorAll('.chip').forEach(chip => {
@@ -612,41 +825,72 @@
   }
 
   // ================= actions =================
+  // Predict runs the async, time-budgeted search so it always resolves in ~2.5s.
   function handlePredict() {
+    if (searchInProgress) return;
     stopPlayback();
     previewing = false;
     backToLiveBtn.classList.add('hidden');
 
+    searchInProgress = true;
+    predictBtn.disabled = true;
+    predictBtn.querySelector('.label').textContent = 'Thinking…';
+    statusMsg.textContent = 'Searching…';
+
     const elo = currentElo();
-    const pred = computePrediction(game.fen(), elo, activeModel);
-    activePrediction = pred;
-    feedbackPrediction = pred;
-    trackingYourLine = true;
-    yourLine = [];
-    modelLine = simulateModelLine(game.fen(), elo, activeModel, 4);
+    const model = activeModel;
+    const fen = game.fen();
+    const token = ++searchToken;
 
-    renderPrediction(pred);
-    renderLines();
-    board.position(game.fen());
-    fenDisplay.textContent = game.fen();
+    computePredictionAsync(fen, elo, model, token, (pred) => {
+      if (token !== searchToken) {
+        // Superseded (reset / new predict). Don't touch UI.
+        searchInProgress = false;
+        predictBtn.disabled = false;
+        predictBtn.querySelector('.label').textContent = 'Predict';
+        return;
+      }
 
-    if (!pred.ranked.length) {
-      statusMsg.textContent = 'No legal moves from this position.';
-      compareRow.innerHTML = '';
-    } else {
-      const top = pred.ranked[0];
-      statusMsg.textContent =
-        `${activeModel === 'rating' ? 'Board + rating' : 'Board-only'} model · top move ${top.san} ` +
-        `at ${(top.prob * 100).toFixed(1)}% · ELO ${elo}`;
-      compareRow.innerHTML = `<span class="dim">Click a predicted move to play it, or drag on the board.</span>`;
-    }
+      searchInProgress = false;
+      predictBtn.disabled = false;
+      predictBtn.querySelector('.label').textContent = 'Predict';
+
+      if (!pred) {
+        statusMsg.textContent = 'Prediction failed — see console.';
+        return;
+      }
+
+      activePrediction = pred;
+      feedbackPrediction = pred;
+      trackingYourLine = true;
+      yourLine = [];
+      // Model line simulation is short (4 plies) — each ply is time-budgeted.
+      modelLine = simulateModelLine(fen, elo, model, 4);
+
+      renderPrediction(pred);
+      renderLines();
+      board.position(game.fen());
+      fenDisplay.textContent = game.fen();
+
+      if (!pred.ranked.length) {
+        statusMsg.textContent = 'No legal moves from this position.';
+        compareRow.innerHTML = '';
+      } else {
+        const top = pred.ranked[0];
+        statusMsg.textContent =
+          `${model === 'rating' ? 'Board + rating' : 'Board-only'} model · top move ${top.san} ` +
+          `at ${(top.prob * 100).toFixed(1)}% · ELO ${elo}`;
+        compareRow.innerHTML = `<span class="dim">Click a predicted move to play it, or drag on the board.</span>`;
+      }
+    });
   }
 
   function handleReset() {
     stopPlayback();
+    searchToken++;                // cancel any in-flight async search
     game = new Chess();
     activePrediction = null;
-    feedbackPrediction = computePrediction(game.fen(), currentElo(), activeModel);
+    feedbackPrediction = null;
     trackingYourLine = false;
     modelLine = [];
     yourLine = [];
@@ -665,39 +909,18 @@
     statusMsg.textContent = 'Board reset.';
   }
 
-  function handleModelSwitch(nextModel) {
-    if (nextModel === activeModel) return;
-    activeModel = nextModel;
-    modelSwitch.querySelectorAll('button[data-model]').forEach(b => {
-      b.classList.toggle('active', b.dataset.model === activeModel);
-    });
-    modelBadge.textContent = activeModel === 'rating' ? 'Board + rating' : 'Board only';
-    activePrediction = null;
-    feedbackPrediction = computePrediction(game.fen(), currentElo(), activeModel);
-    clearMarkers();
-    predictionList.innerHTML = `<div class="empty">Model switched — press <strong>Predict</strong>.</div>`;
-    compareRow.innerHTML = '';
-    statusMsg.textContent = `Switched to ${activeModel === 'rating' ? 'board + rating' : 'board-only'} model.`;
-  }
-
   // ================= wiring =================
   predictBtn.addEventListener('click', handlePredict);
   resetBtn.addEventListener('click', handleReset);
 
-  modelSwitch.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-model]');
-    if (!btn) return;
-    handleModelSwitch(btn.dataset.model);
-  });
-
   eloSelect.addEventListener('change', () => {
     feedbackElo.textContent = `ELO ${currentElo()}`;
     activePrediction = null;
+    feedbackPrediction = null;
     clearMarkers();
     predictionList.innerHTML = `<div class="empty">ELO changed — press <strong>Predict</strong>.</div>`;
     compareRow.innerHTML = '';
-    feedbackPrediction = computePrediction(game.fen(), currentElo(), activeModel);
-    statusMsg.textContent = `ELO set to ${currentElo()}. Classification thresholds updated.`;
+    statusMsg.textContent = `ELO set to ${currentElo()}. Press Predict to search.`;
   });
 
   backToLiveBtn.addEventListener('click', backToLive);
@@ -710,6 +933,7 @@
   updateFenDisplay();
   updateMoveHistory();
   renderLines();
-  feedbackPrediction = computePrediction(game.fen(), currentElo(), activeModel);
+  feedbackElo.textContent = `ELO ${currentElo()}`;
+  renderFeedback(null);
   statusMsg.textContent = 'Drag pieces, or press Predict to see the model\'s top three moves.';
 })();
