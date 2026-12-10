@@ -109,3 +109,30 @@ code {
   padding: 4px 8px;
   background: var(--code-bg);
 }
+.workspace {
+  grid-template-columns: minmax(0, 29.5rem) minmax(17rem, 1fr);
+  gap: 1rem;
+}
+
+.examples {
+  display: grid;
+  gap: .5rem;
+  grid-column: 1 / -1;
+}
+
+.examples button { text-align: left; }
+.examples button[aria-pressed="true"] { border-color: #f2c77b; }
+.example-hint { font-size: .88rem; line-height: 1.5; color: var(--muted); }
+.example-hint a { color: var(--paper); }
+
+@media (min-width: 64rem) {
+  .workspace {
+    grid-template-columns: 11.75rem minmax(0, 29.5rem) minmax(17rem, 1fr);
+  }
+
+  .examples { grid-column: auto; }
+}
+
+@media (max-width: 46rem) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+}
