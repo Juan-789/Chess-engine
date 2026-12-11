@@ -11,34 +11,34 @@ type ChessExample = {
 
 const EXAMPLES: ChessExample[] = [
   {
-    id: '00sO1',
-    title: 'A quiet king move',
-    fen: '1k1r4/pp3pp1/2p1p3/4b3/P3n1P1/8/KPP2PN1/3rBR1R b - - 2 31',
-    san: 'Kc7',
+    id: 'HK7pg',
+    title: 'Take the bishop',
+    fen: 'r2q1rk1/ppp2pp1/2b1p2p/8/3PB3/2P5/P1PB2Pb/R3QRK1 w - - 0 18',
+    san: 'Kxh2',
   },
   {
-    id: '00sJb',
-    title: 'Take the knight',
-    fen: 'Q1b2r1k/p2np2p/5bp1/q7/5P2/4B3/PPP3PP/2KR1B1R w - - 1 17',
-    san: 'Rxd7',
+    id: 'i8rUl',
+    title: 'Fork',
+    fen: '8/ppp5/4bp1p/3p4/3P4/1P1NK2k/P1P5/8 w - - 0 34',
+    san: 'Nf4+',
+  },
+  {
+    id: 'eShnC',
+    title: 'Mate in 2',
+    fen: '2krr3/1p1q1ppp/p1p3b1/2N3P1/Q3P3/4P2P/PPP1n1B1/1K1R3R b - - 5 21',
+    san: 'Qxd1+',
+  },
+  {
+    id: '7ZWbZ',
+    title: 'Mate in 1',
+    fen: '4r1k1/1pq2ppp/p2p1b2/2pB4/P7/5Q2/1PP2PPP/4R1K1 w - - 0 19',
+    san: 'Rxe8#',
   },
   {
     id: 'HiRz9',
-    title: 'Block the check',
-    fen: '4bbk1/1q4p1/5p2/4pN1P/p1B1P1Q1/1p3P2/P5K1/8 b - - 1 44',
-    san: 'Bf7',
-  },
-  {
-    id: '00sJ9',
-    title: 'Lift the rook',
-    fen: 'r3r1k1/p4ppp/2p2n2/1p6/3P1qb1/2NQR3/PPB2PP1/R1B3K1 w - - 5 18',
-    san: 'Rg3',
-  },
-  {
-    id: '7QnmM',
-    title: 'Retreat the king',
-    fen: '5r2/2p1k2p/2p1p2p/p3Q3/4P3/P1PP4/1P1q2PP/R4K2 w - - 1 20',
-    san: 'Kg1',
+    title: 'Punish the block',
+    fen: '5bk1/1q3bp1/5p2/4pN1P/p1B1P1Q1/1p3P2/P5K1/8 w - - 2 45',
+    san: 'Nh6+',
   },
 ];
 const ELO_BUCKETS = Array.from({ length: 14 }, (_, index) => 800 + index * 100);
@@ -294,8 +294,6 @@ export default function App() {
 
           {example && (
             <p className="example-hint">
-              Try <strong>{example.san}</strong>, then select <strong>Show why</strong>.
-              {' '}
               <a href={'https://lichess.org/training/' + example.id}>Lichess source</a>
             </p>
           )}

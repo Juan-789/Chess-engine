@@ -1,4 +1,4 @@
-"""Evaluate board-only and Elo-conditioned move predictors on held-out positions."""
+"""Evaluate board-only and Elo-conditioned move predictors on held-out positions"""
 
 import argparse
 from functools import partial

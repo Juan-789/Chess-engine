@@ -51,7 +51,7 @@
 }
 
 #root {
-  width: 1126px;
+  width: 100%;
   max-width: 100%;
   margin: 0 auto;
   text-align: center;
@@ -110,14 +110,34 @@ code {
   background: var(--code-bg);
 }
 .workspace {
-  grid-template-columns: minmax(0, 29.5rem) minmax(17rem, 1fr);
+  display: grid;
+  grid-template-columns: minmax(10rem, 1fr) minmax(0, min(55vw, 38rem)) minmax(15rem, 1fr);
   gap: 1rem;
+  align-items: start;
 }
+
+.app { width: 100%; box-sizing: border-box; padding: 0 1.5rem 2rem; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.top h1 { font-size: 2rem; margin: 1rem 0; }
+.panel, .board-panel { min-width: 0; }
+.panel { padding: 1rem; border: 1px solid var(--border); border-radius: .5rem; text-align: left; }
+.analysis { display: grid; gap: 1rem; min-width: 0; }
+.analysis .panel { display: grid; gap: .75rem; }
+.panel-header, .board-header { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+.board-header { margin-bottom: .5rem; }
+.board { width: 100%; }
+.fen-panel { margin-top: .75rem; text-align: left; overflow-wrap: anywhere; }
+.fen-panel form { display: flex; gap: .5rem; }
+.fen-panel input { min-width: 0; flex: 1; }
+.moves { margin: 0; padding: 0; list-style: none; }
+.moves li { display: grid; grid-template-columns: 1fr auto; gap: .25rem; }
+.moves small { margin-left: .5rem; }
+.moves meter { width: 100%; grid-column: 1 / -1; }
+.replay-nav, .replay-actions, .promotion { display: flex; flex-wrap: wrap; gap: .5rem; }
 
 .examples {
   display: grid;
   gap: .5rem;
-  grid-column: 1 / -1;
 }
 
 .examples button { text-align: left; }
@@ -125,14 +145,9 @@ code {
 .example-hint { font-size: .88rem; line-height: 1.5; color: var(--muted); }
 .example-hint a { color: var(--paper); }
 
-@media (min-width: 64rem) {
-  .workspace {
-    grid-template-columns: 11.75rem minmax(0, 29.5rem) minmax(17rem, 1fr);
-  }
-
-  .examples { grid-column: auto; }
-}
-
-@media (max-width: 46rem) {
+@media (max-width: 56rem) {
   .workspace { grid-template-columns: minmax(0, 1fr); }
+  .board-panel { grid-row: 1; width: min(100%, 38rem); justify-self: center; }
+  .top h1 { font-size: 1.5rem; }
+  .app { padding-inline: 1rem; }
 }
