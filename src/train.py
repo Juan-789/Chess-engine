@@ -16,7 +16,7 @@ from split_data import read_positions
 
 
 SEED = 42
-BOARD_FEATURES = 12 * 64 + 1 + 4 + 8
+BOARD_FEATURES = 12 * 64 + 1 + 4 + 8 # 781 Zobrist Hashing
 ELO_EMBEDDING_SIZE = 8
 PROMOTION = (("7", "8"), ("2", "1"))
 
